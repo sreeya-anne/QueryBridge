@@ -1,0 +1,5 @@
+# Preserve original evaluation exports byte for byte, including captured model whitespace.
+results/milestone-3/v5-refinement/evaluation_checkpoint_20261201T162006_406041Z.json -text -whitespace
+results/milestone-3/v5-refinement/evaluation_results_20261201T163048_780165Z.csv -text -whitespace
+results/milestone-3/v5-refinement/evaluation_summary_20261201T163048_780165Z.csv -text -whitespace
+results/milestone-3/v5-refinement/evaluation_audit_20261201T163048_780165Z.csv -text -whitespace

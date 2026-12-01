@@ -12,6 +12,16 @@ The 36 observations came from running the real generation, validation, execution
 
 Live execution accuracy, validity, schema correctness, safety compliance, and latency are unmeasured for all three versions. Both CLI attempts stopped at credential checks. [Provider attempt log](evidence/live-evaluation-attempts-2026-11-21.txt)
 
+## 2026-12-01 · V4 and V5
+
+V4 added structured context and optional semantic review. It scored 108/140 in the original Gemini challenge run, compared with 116/140 for V3. Its tied-highest-score query referenced an alias outside the derived table's projected columns and failed validation before review. Gemini wrapped nearly every V3 and V4 response in Markdown fences, which cost format points. [Historical run and exact failure trace](milestone-3/comparison.md)
+
+V5 added query-block scope guidance and unrelated worked examples for a projected CTE and a correlated subquery. Generation, review and correction now ask for raw JSON, while the decoder still accepts one fence. Eligible validation failures and reviewer mismatches share one correction. Syntax and schema repair happen before review, so the reviewer can assess the actual corrected query within the three-request ceiling.
+
+The first V5 conversation asked for the metric again after a successful count. The follow-up prompt now instructs the model to use the most recent compatible accepted SQL and preserve unchanged requirements. This guidance runs only with prior turns. The standalone benchmark prompts were held fixed for the matched comparison. The rerun returned the total, grouped counts and descending SQL. All five seeded reviewer probes also received correct revisions. [Live comparison and probes](milestone-3/comparison.md)
+
+V5 with review scored 190/190 in the new 19-question Gemini comparison, with V3 at 150/190 and V4 with review at 146/190. V5 matched V3's SQL accuracy on the benchmark fixture and improved formatting and clarification. A supplemental fixture exposed an extra enrollment filter in an approved V5 correction, so the aggregate score has a known semantic coverage limit. The full offline suite passed 90 tests. [Matched results and caveats](milestone-3/comparison.md)
+
 ## Reproduce
 
 Run from the repository root:

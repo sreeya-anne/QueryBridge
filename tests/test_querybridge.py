@@ -6,7 +6,7 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 from database import ROOT, format_schema, initialize_database, inspect_schema, open_readonly
-from evaluate import equivalent, load_cases, run_evaluation, save_evaluation, select_cases
+from evaluate import equivalent, latest_saved_evaluation, load_cases, run_evaluation, save_evaluation, select_cases
 from llm import ModelError, generate
 from prompts import EXAMPLES, STRATEGIES
 from validator import QueryEngine, QueryRejected, QueryResults
@@ -333,8 +333,35 @@ def test_dashboard_shows_quick_and_full_request_counts(monkeypatch):
     monkeypatch.setattr(llm, "provider_config", lambda _: ("", "fixture-model"))
     app = AppTest.from_file(ROOT / "app.py", default_timeout=10).run()
     app.sidebar.radio[0].set_value("Evaluation Dashboard").run()
-    assert app.radio[0].options == ["Quick evaluation", "Full evaluation"]
+    assert app.radio[0].options == ["Quick evaluation", "Full evaluation", "Milestone 3 challenge set",
+                                   "V5 comparison (challenge and held-out)"]
     assert any("12 held-out questions · 36 initial" in item.value for item in app.markdown)
     app.radio[0].set_value("full").run()
     assert any("34 held-out questions · 102 initial" in item.value for item in app.markdown)
     assert not app.exception
+
+
+def test_latest_saved_evaluation_loads_nested_checkpoint_and_paired_exports(database, tmp_path):
+    nested = tmp_path / "milestone-3" / "v5-refinement"
+    checkpoint = nested / "evaluation_checkpoint_fixture.json"
+    cases = select_cases("refinement")[:1]
+    versions = ("V5",)
+    details, summary = run_evaluation(
+        TestClient(structured(cases[0]["reference_sql"]), '{"verdict":"approve","explanation":"Matches."}'),
+        database, cases=cases, versions=versions, review=True, checkpoint=checkpoint,
+    )
+    exports = save_evaluation(details, summary, nested)
+    save_evaluation(details, summary.assign(evaluated_cases=0, final_api_errors=1), nested)
+
+    wrong_database = json.loads(checkpoint.read_text(encoding="utf-8"))
+    wrong_database["manifest"]["database"] = "other.sqlite3"
+    wrong_database["timestamp"] = "2099-01-01T10:00:00+00:00"
+    (tmp_path / "evaluation_checkpoint_other.json").write_text(json.dumps(wrong_database), encoding="utf-8")
+    args = (tmp_path, cases, "Fixture", "fixture-model", versions)
+    with pytest.raises(ModelError, match="No saved evaluation"):
+        latest_saved_evaluation(*args, review=False, database=database)
+
+    saved_details, saved_summary, saved_exports = latest_saved_evaluation(*args, review=True, database=database)
+    assert saved_exports == exports
+    assert saved_details["outcome"].tolist() == ["correct"]
+    assert saved_summary[["rubric_points", "rubric_denominator", "execution_accuracy"]].iloc[0].tolist() == [10, 10, 1]

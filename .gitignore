@@ -5,9 +5,14 @@
 __pycache__/
 .pytest_cache/
 data/*.sqlite3*
-results/*.csv
-results/*.html
-results/evaluation_checkpoint_*.json
-results/evaluation_checkpoint_*.lock
+results/**/*.csv
+results/**/*.html
+results/**/evaluation_checkpoint_*.json
+results/**/evaluation_checkpoint_*.lock*
+# Original V5 comparison shipped for offline viewing on deployed instances.
+!results/milestone-3/v5-refinement/evaluation_checkpoint_20261201T162006_406041Z.json
+!results/milestone-3/v5-refinement/evaluation_results_20261201T163048_780165Z.csv
+!results/milestone-3/v5-refinement/evaluation_summary_20261201T163048_780165Z.csv
+!results/milestone-3/v5-refinement/evaluation_audit_20261201T163048_780165Z.csv
 *.pyc
 .streamlit/secrets.toml
