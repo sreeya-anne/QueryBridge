@@ -1,5 +1,7 @@
 """Versioned prompts and training examples, independent of the benchmark."""
 from dataclasses import dataclass
+import json
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -10,6 +12,46 @@ class Strategy:
 
     def render(self, question, schema):
         return self.template.replace("{schema}", schema).replace("{examples}", EXAMPLES).replace("{question}", question)
+
+
+def saved_template(version, name):
+    return (Path(__file__).resolve().parent / "prompts" / version.lower() / f"{name}.txt").read_text(
+        encoding="utf-8").rstrip()
+
+
+V4_REVIEW_TEMPLATE = saved_template("V4", "review")
+V4_REPAIR_TEMPLATE = saved_template("V4", "repair")
+V5_REVIEW_TEMPLATE = saved_template("V5", "review")
+V5_REPAIR_TEMPLATE = saved_template("V5", "repair")
+V5_CONVERSATION_INSTRUCTION = saved_template("V5", "conversation")
+CONTEXT_VERSIONS = ("V4", "V5")
+REVIEW_TEMPLATES = {"V4": V4_REVIEW_TEMPLATE, "V5": V5_REVIEW_TEMPLATE}
+CORRECTION_TEMPLATES = {"V4": V4_REPAIR_TEMPLATE, "V5": V5_REPAIR_TEMPLATE}
+
+
+def render_v4(template, question, schema, context=(), **fields):
+    turns = [
+        {"question": turn["question"][:600], "sql": turn["sql"],
+         "summary": turn["summary"][:200]}
+        for turn in context[-3:] if len(turn["sql"]) <= 2500
+    ]
+    payload = dict(question=question, schema=schema, prior_turns=turns, **fields)
+    return template.replace("{input}", json.dumps(payload, ensure_ascii=False))
+
+
+@dataclass(frozen=True)
+class V4Strategy(Strategy):
+    def render(self, question, schema, context=()):
+        return render_v4(self.template, question, schema, context)
+
+
+@dataclass(frozen=True)
+class V5Strategy(V4Strategy):
+    def render(self, question, schema, context=()):
+        template = self.template
+        if context:
+            template = template.replace("Input JSON:", V5_CONVERSATION_INSTRUCTION + "\n\nInput JSON:", 1)
+        return render_v4(template, question, schema, context)
 
 
 STRATEGIES = {
@@ -28,7 +70,14 @@ Schema:
 Examples:
 {examples}
 Question: {question}"""),
+    "V4": V4Strategy("Context + semantic review", "Adds grounded follow-ups and optional pre-execution review.",
+                     saved_template("V4", "generate")),
+    "V5": V5Strategy("Scoped SQL + bounded correction",
+                     "Adds alias and query-block guidance and a shared correction budget.",
+                     saved_template("V5", "generate")),
 }
+
+LEGACY_VERSIONS = ("V1", "V2", "V3")
 
 EXAMPLES = """Question: List the titles of two-credit courses.
 Response: {"status":"sql","sql":"SELECT title FROM courses WHERE credits = 2","explanation":"Filters courses by credit value."}

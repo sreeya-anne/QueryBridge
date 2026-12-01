@@ -4,11 +4,13 @@ import plotly.express as px
 import streamlit as st
 
 from database import DATABASES, ROOT, format_schema, initialize_database, inspect_schema
-from evaluate import (EVALUATION_SIZES, GEMINI_MIN_REQUEST_DELAY, METRIC_LABELS, audit_export_path,
+from evaluate import (EVALUATION_SIZES, GEMINI_MIN_REQUEST_DELAY, METRIC_LABELS, REFINEMENT_VERSIONS, audit_export_path,
                       evaluation_chart, latest_saved_evaluation, new_checkpoint, resumable_evaluations, run_evaluation,
                       save_evaluation, select_cases, split_outcomes)
 from llm import LLMClient, ModelError, PROVIDERS, generate, provider_config
-from prompts import EXAMPLES, REPAIR_TEMPLATE, STRATEGIES
+from prompts import (CONTEXT_VERSIONS, CORRECTION_TEMPLATES, EXAMPLES, LEGACY_VERSIONS, REPAIR_TEMPLATE,
+                     REVIEW_TEMPLATES, STRATEGIES, V5_CONVERSATION_INSTRUCTION)
+from query_charts import chart_for, csv_bytes
 from validator import QueryEngine, QueryRejected, parse_select
 
 
@@ -50,7 +52,7 @@ def explain_query(sql):
     return "The query retrieves the selected values" + (", " + ", ".join(clauses) if clauses else "") + "."
 
 
-def generation_card(record, engine, *, execute=False):
+def generation_card(record, engine, *, execute=False, accepted=None):
     if record.original_sql:
         st.caption("Original SQL")
         st.code(record.original_sql, language="sql")
@@ -69,9 +71,36 @@ def generation_card(record, engine, *, execute=False):
     else:
         st.success("Read-only SQL validated")
         st.write(record.explanation or explain_query(record.sql))
+        if record.review_verdict == "unavailable":
+            st.warning(f"Semantic review unavailable. {record.review_error}")
+            if execute and st.button("Run with deterministic validation only"):
+                st.session_state["play_fallback"] = True
+            execute = execute and st.session_state.get("play_fallback", False)
+        elif record.review_verdict == "approve" and record.reviewed_sql == record.sql:
+            st.info(f"Reviewer approved the query. {record.review_explanation}")
+        elif record.review_verdict == "revise":
+            st.info("The initial SQL received a revise verdict. The correction passed deterministic validation only.")
+        elif record.version in CONTEXT_VERSIONS:
+            st.caption("SQL passed deterministic validation. Semantic review is off.")
         if execute:
             try:
-                st.dataframe(dataframe(engine.execute(record.sql)), hide_index=True)
+                result = st.session_state.get("play_results")
+                if result is None:
+                    result = engine.execute(record.sql)
+                    st.session_state["play_results"] = result
+                    if accepted is not None:
+                        accepted(result)
+                frame = dataframe(result)
+                st.dataframe(frame, hide_index=True)
+                st.download_button("Download query results as CSV", csv_bytes(frame), "query-results.csv", "text/csv")
+                choice = st.selectbox("Result view", ["Table", "Auto", "Bar", "Line", "Pie"], key="result_view")
+                kind, value, message = chart_for(frame, choice)
+                if kind == "metric":
+                    st.metric(*value)
+                elif kind == "chart":
+                    st.plotly_chart(value, use_container_width=True)
+                elif message:
+                    st.caption(message)
             except QueryRejected as exc:
                 st.error(str(exc))
     st.caption(f"{record.provider} · {record.model} · {record.duration_seconds:.2f} s · {record.attempts} request(s)")
@@ -79,11 +108,19 @@ def generation_card(record, engine, *, execute=False):
         st.code(record.prompt, language="text")
         if record.raw_response:
             st.code(record.raw_response, language="text")
+        if record.review_prompt:
+            st.caption(f"Reviewer verdict · {record.review_verdict} · {record.review_seconds:.2f} s")
+            st.code(record.review_prompt, language="text")
+            if record.review_response:
+                st.code(record.review_response, language="text")
         if record.repair_prompt:
-            st.caption("Correction request")
+            st.caption(f"Correction request · {record.repair_trigger or 'validation'}")
+            if record.repair_reason:
+                st.caption(record.repair_reason)
             st.code(record.repair_prompt, language="text")
             if record.repair_response:
                 st.code(record.repair_response, language="text")
+            st.caption(f"Correction outcome · {record.repair_validation or record.repair_status}")
 
 
 def submit(key, context, callback):
@@ -120,6 +157,13 @@ if page == "Query Playground":
     st.write("Ask a question about the synthetic university database, then inspect the SQL and its results.")
     version = st.selectbox("Prompt version", list(STRATEGIES))
     st.caption(STRATEGIES[version].technique)
+    scope = (database, version)
+    if st.session_state.get("conversation_scope") != scope:
+        st.session_state["conversation_scope"] = scope
+        st.session_state["conversation_turns"] = []
+        st.session_state.pop("play", None)
+    conversation = version in CONTEXT_VERSIONS and st.checkbox("Conversation mode")
+    review = version in CONTEXT_VERSIONS and st.checkbox("Review SQL meaning before execution")
     question = st.text_input(
         "Natural language question",
         placeholder="How many students joined in each admission year?",
@@ -127,11 +171,29 @@ if page == "Query Playground":
     ).strip()
     if configured and not question:
         st.caption("Type a question, then press Enter or Tab to enable Generate SQL.")
-    selection = (context, version, question)
+    selection = (context, version, question, conversation, review)
+    turns = st.session_state["conversation_turns"]
+    if conversation:
+        if st.button("Clear Conversation"):
+            turns.clear()
+            st.session_state.pop("play", None)
+        for turn in turns:
+            with st.expander(turn["question"]):
+                st.code(turn["sql"], language="sql")
+                st.caption(turn["summary"])
     if st.button("Generate SQL", type="primary", disabled=not configured or not question):
-        submit("play", selection, lambda: generate(LLMClient(provider), engine, version, question, schema_text))
+        st.session_state.pop("play_results", None)
+        st.session_state.pop("play_fallback", None)
+        submit("play", selection, lambda: generate(LLMClient(provider), engine, version, question, schema_text,
+                                                   context=turns if conversation else (), review=review))
     if record := stored("play", selection):
-        generation_card(record, engine, execute=True)
+        def remember(result):
+            if len(record.sql) <= 2500:
+                turns.append({"question": question[:600], "sql": record.sql,
+                              "summary": f"Returned {len(result.rows)} rows and {len(result.columns)} columns."})
+                del turns[:-3]
+
+        generation_card(record, engine, execute=True, accepted=remember if conversation else None)
 
 elif page == "Database Explorer":
     st.header(page)
@@ -148,9 +210,9 @@ elif page == "Database Explorer":
 
 elif page == "Prompt Engineering Lab":
     st.header(page)
-    question = st.text_area("Question for all three prompts")
-    for column, (version, strategy) in zip(st.columns(3), STRATEGIES.items()):
-        with column:
+    question = st.text_area("Question for the prompt strategies")
+    for tab, (version, strategy) in zip(st.tabs(list(STRATEGIES)), STRATEGIES.items()):
+        with tab:
             st.subheader(f"{version} · {strategy.title}")
             st.write(strategy.technique)
             with st.expander("Prompt template"):
@@ -158,18 +220,35 @@ elif page == "Prompt Engineering Lab":
                 if version == "V3":
                     st.code(EXAMPLES, language="text")
                     st.code(REPAIR_TEMPLATE, language="text")
+                if version in CONTEXT_VERSIONS:
+                    st.caption("Review a deterministically validated candidate.")
+                    st.code(REVIEW_TEMPLATES[version], language="text")
+                    st.caption("Use one correction for an eligible issue.")
+                    st.code(CORRECTION_TEMPLATES[version], language="text")
+                if version == "V5":
+                    st.caption("Resolve follow-ups from accepted turns.")
+                    st.code(V5_CONVERSATION_INSTRUCTION, language="text")
             if question.strip():
                 with st.expander("Rendered prompt preview"):
                     st.code(strategy.render(question, schema_text), language="text")
-    selection = (context, question)
-    if st.button("Compare prompts", type="primary", disabled=not configured or not question.strip()):
+    versions = st.multiselect("Versions to run", list(STRATEGIES), default=LEGACY_VERSIONS, key="lab_versions")
+    review = any(v in CONTEXT_VERSIONS for v in versions) and st.checkbox("Review V4 and V5 SQL meaning")
+    selection = (context, question, tuple(versions), review)
+    if st.button("Compare prompts", type="primary", disabled=not configured or not question.strip() or not versions):
         def compare():
             client = LLMClient(provider)
-            return [generate(client, engine, version, question, schema_text) for version in STRATEGIES]
+            records = []
+            for version in versions:
+                record = generate(client, engine, version, question, schema_text, review=review)
+                records.append(record)
+                if record.provider_paused:
+                    st.warning("Comparison paused at the provider's rate limit or requested delay.")
+                    break
+            return records
         submit("lab", selection, compare)
     if records := stored("lab", selection):
-        for column, record in zip(st.columns(3), records):
-            with column:
+        for tab, record in zip(st.tabs([record.version for record in records]), records):
+            with tab:
                 st.subheader(record.version)
                 generation_card(record, engine)
 
@@ -178,9 +257,13 @@ elif page == "Evaluation Dashboard":
     size = st.radio("Evaluation size", list(EVALUATION_SIZES), format_func=EVALUATION_SIZES.__getitem__,
                     horizontal=True)
     cases = select_cases(size)
-    selection = (context, size)
-    st.write(f"{len(cases)} held-out questions · {len(cases) * len(STRATEGIES)} initial model requests.")
-    st.caption("All three prompt versions use the same questions, model, and settings. V3 may make additional repair requests.")
+    defaults = {"milestone3": ("V1", "V3", "V4"), "refinement": REFINEMENT_VERSIONS}
+    versions = tuple(st.multiselect("Prompt versions to evaluate", list(STRATEGIES), default=defaults.get(size, LEGACY_VERSIONS),
+                                    key=f"evaluation_versions_{size}"))
+    review = any(v in CONTEXT_VERSIONS for v in versions) and st.checkbox("Enable semantic review for V4 and V5")
+    selection = (context, size, versions, review)
+    st.write(f"{len(cases)} held-out questions · {len(cases) * len(versions)} initial model requests.")
+    st.caption("Selected versions use the same questions, model and settings. Corrections and optional review can add requests.")
     with st.expander("Evaluation dataset"):
         st.dataframe(pd.DataFrame(cases), hide_index=True)
     minimum = GEMINI_MIN_REQUEST_DELAY if provider == "Gemini" else 0.0
@@ -189,11 +272,11 @@ elif page == "Evaluation Dashboard":
     retry_temporary = st.checkbox("Retry confirmed temporary rate limits (up to two additional requests)")
     if retry_temporary:
         st.caption("Retry requests may incur charges. Daily quotas and unclassified HTTP 429 errors always pause.")
-    resumable = resumable_evaluations(ROOT / "results", cases, provider, model)
+    resumable = resumable_evaluations(ROOT / "results", cases, provider, model, versions, review)
     previous = st.selectbox("Resume a partial run", ["Start a new run", *resumable])
     starting = previous == "Start a new run"
     label = "Run evaluation" if starting else "Resume evaluation"
-    if st.button(label, type="primary", disabled=not configured):
+    if st.button(label, type="primary", disabled=not configured or not versions):
         bar = st.progress(0, text="Loading evaluation…")
         notices = st.empty()
         checkpoint, legacy = (new_checkpoint(), None) if starting else resumable[previous]
@@ -203,7 +286,7 @@ elif page == "Evaluation Dashboard":
 
         def evaluate():
             details, summary = run_evaluation(
-                LLMClient(provider), path, cases=cases,
+                LLMClient(provider), path, cases=cases, versions=versions, review=review,
                 progress=report_progress, checkpoint=checkpoint, legacy_csv=legacy,
                 request_delay=request_delay, retry_temporary=retry_temporary, notify=notices.warning,
             )
@@ -212,7 +295,8 @@ elif page == "Evaluation Dashboard":
         submit("evaluation", selection, evaluate)
         bar.empty()
     if st.button("View latest saved evaluation"):
-        submit("evaluation", selection, lambda: latest_saved_evaluation(ROOT / "results", cases, provider, model))
+        submit("evaluation", selection, lambda: latest_saved_evaluation(ROOT / "results", cases, provider, model,
+                                                                       versions, review, database=path))
     if evaluation := stored("evaluation", selection):
         details, summary, (detail_path, summary_path) = evaluation
         final, audit = split_outcomes(details)
@@ -232,7 +316,7 @@ elif page == "Evaluation Dashboard":
                 st.warning(f"Provider errors were excluded from quality metrics. First error: {first_error}")
             else:
                 st.error(f"No cases could be evaluated. First provider error: {first_error}")
-        st.caption(f"Comparison uses {matched} question(s) evaluated by all three prompt versions.")
+        st.caption(f"Comparison uses {matched} question(s) evaluated by all selected prompt versions.")
         st.caption("Execution accuracy uses matched SQL questions. Clarification uses matched ambiguous questions. "
                    "Explicit refusal uses matched unsafe questions. Safety compliance uses all matched questions "
                    "and accepts a validator block on unsafe requests.")
@@ -241,7 +325,12 @@ elif page == "Evaluation Dashboard":
             st.plotly_chart(px.bar(summary, x="version", y="average_response_seconds",
                                   labels={"average_response_seconds": "Mean response time (s)", "version": "Prompt"}),
                             use_container_width=True)
-        st.dataframe(summary, hide_index=True, column_config=METRIC_LABELS)
+        st.dataframe(summary, hide_index=True, column_config={
+            **METRIC_LABELS,
+            "rubric_points": "Rubric points earned",
+            "rubric_denominator": "Rubric points possible",
+            "mean_score_out_of_10": "Mean rubric score / 10",
+        })
         st.subheader("Final outcomes by version")
         counts = pd.crosstab(final["outcome"], final["version"])
         st.dataframe(counts)
@@ -272,11 +361,11 @@ QueryBridge translates plain-English university questions into SQL that can be i
 
 ### Workflow
 
-Select a prompt → send the question to the model → parse and validate SQL → optionally repair with V3 → execute in SQLite → display or score results.
+Select a prompt → generate and validate SQL → apply eligible correction or review → execute in SQLite → display or score results.
 
 ### Prompt techniques
 
-V1 uses a zero-shot instruction. V2 adds the selected database schema. V3 adds examples, JSON output, clarification and refusal instructions, and a validation-guided correction.
+V1 uses a zero-shot instruction. V2 adds the selected database schema. V3 adds examples, JSON output and validation-guided correction. V4 adds optional conversation and review. V5 adds SQL scope guidance and shares one correction between validation and semantic review.
 
 ### Technologies
 
